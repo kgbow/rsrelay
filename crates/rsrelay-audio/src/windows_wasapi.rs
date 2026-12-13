@@ -59,24 +59,34 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
 
-use crate::device::{is_virtual_mic_input_device_name, AudioDeviceInfo, AudioError, CaptureSource};
+use crate::device::{
+    is_virtual_mic_input_device_name, is_virtual_mic_output_sink_name, AudioDeviceInfo, AudioError,
+    CaptureSource,
+};
 use crate::windows_virtual_mic::{is_virtual_mic_driver_available, VIRTUAL_MIC_OUTPUT_DEVICE_NAME};
 
 const HRESULT_ELEMENT_NOT_FOUND: HRESULT = HRESULT(0x80070490u32 as i32);
 const HRESULT_NO_SYSTEM_RESOURCES: HRESULT = HRESULT(0x800705AAu32 as i32);
 const HRESULT_RPC_SERVER_UNAVAILABLE: HRESULT = HRESULT(0x800706BAu32 as i32);
+const AUDCLNT_E_DEVICE_IN_USE: HRESULT = HRESULT(0x8889000Au32 as i32);
 const AUDCLNT_E_SERVICE_NOT_RUNNING: HRESULT = HRESULT(0x8889000Fu32 as i32);
 
 enum WasapiInitError {
     DeviceNotFound(String),
-    Wasapi { device: String, detail: String },
+    Wasapi {
+        device: String,
+        detail: String,
+        code: Option<HRESULT>,
+    },
 }
 
 impl From<WasapiInitError> for AudioError {
     fn from(err: WasapiInitError) -> Self {
         match err {
             WasapiInitError::DeviceNotFound(d) => AudioError::DeviceNotFound(d),
-            WasapiInitError::Wasapi { device, detail } => AudioError::Wasapi { device, detail },
+            WasapiInitError::Wasapi { device, detail, .. } => {
+                AudioError::Wasapi { device, detail }
+            }
         }
     }
 }
@@ -90,6 +100,10 @@ fn format_wasapi_err(context: &str, err: &windows::core::Error) -> String {
     } else if code == AUDCLNT_E_SERVICE_NOT_RUNNING || code == HRESULT_RPC_SERVER_UNAVAILABLE {
         format!(
             "{context}: {err} (Windows Audio service `Audiosrv` is not running — run `Start-Service Audiosrv` as Administrator)"
+        )
+    } else if code == AUDCLNT_E_DEVICE_IN_USE {
+        format!(
+            "{context}: {err} (AUDCLNT_E_DEVICE_IN_USE — endpoint is locked by another exclusive stream or sibling WDM pin)"
         )
     } else {
         format!("{context}: {err}")
@@ -463,12 +477,13 @@ pub fn list_audio_devices_native() -> Result<Vec<AudioDeviceInfo>, AudioError> {
 unsafe fn select_imm_device(
     data_flow: Audio::EDataFlow,
     name_filter: Option<&str>,
-    avoid_virtual_mic_inputs: bool,
+    avoid_virtual_loopback: bool,
 ) -> Result<(IMMDevice, String), WasapiInitError> {
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         .map_err(|e| WasapiInitError::Wasapi {
         device: "MMDeviceEnumerator".to_string(),
         detail: format!("CoCreateInstance(MMDeviceEnumerator) failed: {e}"),
+        code: Some(e.code()),
     })?;
 
     if let Some(filter) = name_filter {
@@ -478,12 +493,14 @@ unsafe fn select_imm_device(
             .map_err(|e| WasapiInitError::Wasapi {
                 device: filter.to_string(),
                 detail: format!("EnumAudioEndpoints failed: {e}"),
+                code: Some(e.code()),
             })?;
         let count = collection
             .GetCount()
             .map_err(|e| WasapiInitError::Wasapi {
                 device: filter.to_string(),
                 detail: format!("IMMDeviceCollection::GetCount failed: {e}"),
+                code: Some(e.code()),
             })?;
         for idx in 0..count {
             if let Ok(dev) = collection.Item(idx) {
@@ -511,20 +528,46 @@ unsafe fn select_imm_device(
                 WasapiInitError::Wasapi {
                     device: fallback_label.to_string(),
                     detail: format_wasapi_err("GetDefaultAudioEndpoint failed", &e),
+                    code: Some(e.code()),
                 }
             }
         })?;
     let default_name = read_device_friendly_name(&default_dev);
 
-    if avoid_virtual_mic_inputs && is_virtual_mic_input_device_name(&default_name) {
-        if let Ok(collection) = enumerator.EnumAudioEndpoints(data_flow, DEVICE_STATE_ACTIVE) {
-            if let Ok(count) = collection.GetCount() {
-                for idx in 0..count {
-                    if let Ok(dev) = collection.Item(idx) {
-                        let name = read_device_friendly_name(&dev);
-                        if !is_virtual_mic_input_device_name(&name) {
-                            return Ok((dev, name));
+    if avoid_virtual_loopback {
+        if data_flow == Audio::eCapture && is_virtual_mic_input_device_name(&default_name) {
+            if let Ok(collection) = enumerator.EnumAudioEndpoints(data_flow, DEVICE_STATE_ACTIVE) {
+                if let Ok(count) = collection.GetCount() {
+                    for idx in 0..count {
+                        if let Ok(dev) = collection.Item(idx) {
+                            let name = read_device_friendly_name(&dev);
+                            if !is_virtual_mic_input_device_name(&name) {
+                                return Ok((dev, name));
+                            }
                         }
+                    }
+                }
+            }
+        } else if data_flow == Audio::eRender && is_virtual_mic_output_sink_name(&default_name) {
+            // When VB-CABLE installer hijacks OS Default Output to `CABLE Input`, avoid capturing
+            // from or playing speaker audio into a Virtual Mic sink (preventing self-echo loops).
+            if let Ok(collection) = enumerator.EnumAudioEndpoints(data_flow, DEVICE_STATE_ACTIVE) {
+                if let Ok(count) = collection.GetCount() {
+                    let mut virtual_speaker_fallback: Option<(IMMDevice, String)> = None;
+                    for idx in 0..count {
+                        if let Ok(dev) = collection.Item(idx) {
+                            let name = read_device_friendly_name(&dev);
+                            if !is_virtual_mic_output_sink_name(&name) {
+                                if !name.to_ascii_lowercase().contains("virtual speakers") {
+                                    return Ok((dev, name));
+                                } else if virtual_speaker_fallback.is_none() {
+                                    virtual_speaker_fallback = Some((dev, name));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(fallback) = virtual_speaker_fallback {
+                        return Ok(fallback);
                     }
                 }
             }
@@ -740,6 +783,7 @@ impl WasapiCaptureStream {
                         let _ = init_tx.send(Err(WasapiInitError::Wasapi {
                             device: "COM".to_string(),
                             detail,
+                            code: None,
                         }));
                         return;
                     }
@@ -769,6 +813,7 @@ impl WasapiCaptureStream {
                     let _ = init_tx.send(Err(WasapiInitError::Wasapi {
                         device: device_name,
                         detail: format_wasapi_err("IAudioClient::Start failed", &e),
+                        code: Some(e.code()),
                     }));
                     return;
                 }
@@ -850,7 +895,7 @@ unsafe fn init_capture_pipeline(
     } else {
         Audio::eCapture
     };
-    let (device, device_name) = select_imm_device(data_flow, filter, !is_loopback)?;
+    let (device, device_name) = select_imm_device(data_flow, filter, filter.is_none())?;
 
     let base_flag = if is_loopback {
         AUDCLNT_STREAMFLAGS_LOOPBACK
@@ -862,15 +907,18 @@ unsafe fn init_capture_pipeline(
         WasapiInitError::Wasapi {
             device: device_name.clone(),
             detail: format_wasapi_err("IMMDevice::Activate(IAudioClient) failed", &e),
+            code: Some(e.code()),
         }
     })?;
     let mix_fmt = MixFormatPtr(client1.GetMixFormat().map_err(|e| WasapiInitError::Wasapi {
         device: device_name.clone(),
         detail: format_wasapi_err("IAudioClient::GetMixFormat failed", &e),
+        code: Some(e.code()),
     })?);
     let parsed_fmt = parse_mix_format(mix_fmt.0).map_err(|detail| WasapiInitError::Wasapi {
         device: device_name.clone(),
         detail,
+        code: None,
     })?;
 
     // Initialize the primary capture stream BEFORE opening the optional silent keepalive render
@@ -888,6 +936,7 @@ unsafe fn init_capture_pipeline(
         let ev = EventHandle::new_auto_reset().map_err(|detail| WasapiInitError::Wasapi {
             device: device_name.clone(),
             detail,
+            code: None,
         })?;
         if client1.SetEventHandle(ev.raw()).is_ok() {
             (client1, Some(ev))
@@ -897,6 +946,7 @@ unsafe fn init_capture_pipeline(
                 WasapiInitError::Wasapi {
                     device: device_name.clone(),
                     detail: format_wasapi_err("Activate polling fallback failed", &e),
+                    code: Some(e.code()),
                 }
             })?;
             client2
@@ -904,6 +954,7 @@ unsafe fn init_capture_pipeline(
                 .map_err(|e| WasapiInitError::Wasapi {
                     device: device_name.clone(),
                     detail: format_wasapi_err("IAudioClient::Initialize polling fallback failed", &e),
+                    code: Some(e.code()),
                 })?;
             (client2, None)
         }
@@ -915,6 +966,7 @@ unsafe fn init_capture_pipeline(
             WasapiInitError::Wasapi {
                 device: device_name.clone(),
                 detail: format_wasapi_err("Activate fallback failed", &e),
+                code: Some(e.code()),
             }
         })?;
         client2
@@ -927,6 +979,7 @@ unsafe fn init_capture_pipeline(
                 WasapiInitError::Wasapi {
                     device: device_name.clone(),
                     detail: format_wasapi_err(&ctx, &e),
+                    code: Some(e.code()),
                 }
             })?;
         (client2, None)
@@ -938,6 +991,7 @@ unsafe fn init_capture_pipeline(
             .map_err(|e| WasapiInitError::Wasapi {
                 device: device_name.clone(),
                 detail: format_wasapi_err("GetService(IAudioCaptureClient) failed", &e),
+                code: Some(e.code()),
             })?;
 
     let keepalive = if is_loopback {
@@ -1136,6 +1190,7 @@ impl WasapiPlaybackStream {
                         let _ = init_tx.send(Err(WasapiInitError::Wasapi {
                             device: "COM".to_string(),
                             detail,
+                            code: None,
                         }));
                         return;
                     }
@@ -1173,6 +1228,7 @@ impl WasapiPlaybackStream {
                     let _ = init_tx.send(Err(WasapiInitError::Wasapi {
                         device: device_name,
                         detail: format_wasapi_err("IAudioClient::Start failed", &e),
+                        code: Some(e.code()),
                     }));
                     return;
                 }
@@ -1253,24 +1309,40 @@ struct PlaybackPipeline {
     audio_event: Option<EventHandle>,
 }
 
-unsafe fn init_playback_pipeline(
-    filter: Option<&str>,
-) -> Result<PlaybackPipeline, WasapiInitError> {
-    let (device, device_name) = select_imm_device(Audio::eRender, filter, false)?;
+/// Return the sibling render endpoint substring for VB-Audio Virtual Cable (`3.5.x`), where
+/// `CABLE Input` (`out1_wave`) and `CABLE In 16ch` (`out2_wave`) share a single internal WDM
+/// pipe into `CABLE Output` and only one render pin can be active in `audiodg.exe` at a time.
+fn vbcable_sibling_render_filter(device_name: &str) -> Option<&'static str> {
+    let lower = device_name.to_ascii_lowercase();
+    if lower.contains("cable input") {
+        Some("cable in 16")
+    } else if lower.contains("cable in 16") {
+        Some("cable input")
+    } else {
+        None
+    }
+}
 
+unsafe fn init_playback_on_device(
+    device: IMMDevice,
+    device_name: String,
+) -> Result<PlaybackPipeline, WasapiInitError> {
     let client1: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(|e| {
         WasapiInitError::Wasapi {
             device: device_name.clone(),
             detail: format_wasapi_err("IMMDevice::Activate(IAudioClient) failed", &e),
+            code: Some(e.code()),
         }
     })?;
     let mix_fmt = MixFormatPtr(client1.GetMixFormat().map_err(|e| WasapiInitError::Wasapi {
         device: device_name.clone(),
         detail: format_wasapi_err("IAudioClient::GetMixFormat failed", &e),
+        code: Some(e.code()),
     })?);
     let parsed_fmt = parse_mix_format(mix_fmt.0).map_err(|detail| WasapiInitError::Wasapi {
         device: device_name.clone(),
         detail,
+        code: None,
     })?;
 
     let init_event_res = client1.Initialize(
@@ -1286,6 +1358,7 @@ unsafe fn init_playback_pipeline(
         let ev = EventHandle::new_auto_reset().map_err(|detail| WasapiInitError::Wasapi {
             device: device_name.clone(),
             detail,
+            code: None,
         })?;
         if client1.SetEventHandle(ev.raw()).is_ok() {
             (client1, Some(ev))
@@ -1295,6 +1368,7 @@ unsafe fn init_playback_pipeline(
                 WasapiInitError::Wasapi {
                     device: device_name.clone(),
                     detail: format_wasapi_err("Activate polling fallback failed", &e),
+                    code: Some(e.code()),
                 }
             })?;
             client2
@@ -1302,6 +1376,7 @@ unsafe fn init_playback_pipeline(
                 .map_err(|e| WasapiInitError::Wasapi {
                     device: device_name.clone(),
                     detail: format_wasapi_err("Initialize polling fallback failed", &e),
+                    code: Some(e.code()),
                 })?;
             (client2, None)
         }
@@ -1311,6 +1386,7 @@ unsafe fn init_playback_pipeline(
             WasapiInitError::Wasapi {
                 device: device_name.clone(),
                 detail: format_wasapi_err("Activate fallback failed", &e),
+                code: Some(e.code()),
             }
         })?;
         client2
@@ -1323,6 +1399,7 @@ unsafe fn init_playback_pipeline(
                 WasapiInitError::Wasapi {
                     device: device_name.clone(),
                     detail: format_wasapi_err(&ctx, &e),
+                    code: Some(e.code()),
                 }
             })?;
         (client2, None)
@@ -1333,6 +1410,7 @@ unsafe fn init_playback_pipeline(
         .map_err(|e| WasapiInitError::Wasapi {
             device: device_name.clone(),
             detail: format_wasapi_err("GetBufferSize failed", &e),
+            code: Some(e.code()),
         })?;
     let render_client: IAudioRenderClient =
         audio_client
@@ -1340,6 +1418,7 @@ unsafe fn init_playback_pipeline(
             .map_err(|e| WasapiInitError::Wasapi {
                 device: device_name.clone(),
                 detail: format_wasapi_err("GetService(IAudioRenderClient) failed", &e),
+                code: Some(e.code()),
             })?;
 
     Ok(PlaybackPipeline {
@@ -1350,6 +1429,40 @@ unsafe fn init_playback_pipeline(
         render_client,
         audio_event,
     })
+}
+
+unsafe fn init_playback_pipeline(
+    filter: Option<&str>,
+) -> Result<PlaybackPipeline, WasapiInitError> {
+    let (device, device_name) = select_imm_device(Audio::eRender, filter, filter.is_none())?;
+
+    match init_playback_on_device(device, device_name.clone()) {
+        Ok(pipeline) => Ok(pipeline),
+        Err(primary_err) => {
+            if matches!(
+                primary_err,
+                WasapiInitError::Wasapi {
+                    code: Some(c),
+                    ..
+                } if c == AUDCLNT_E_DEVICE_IN_USE
+            ) {
+                if let Some(sibling_kw) = vbcable_sibling_render_filter(&device_name) {
+                    if let Ok((sib_dev, sib_name)) =
+                        select_imm_device(Audio::eRender, Some(sibling_kw), false)
+                    {
+                        if let Ok(sib_pipeline) = init_playback_on_device(sib_dev, sib_name) {
+                            tracing::info!(
+                                "VB-CABLE render pin '{device_name}' busy (0x8889000A); transparently routed to sibling pin '{}' feeding CABLE Output",
+                                sib_pipeline.device_name
+                            );
+                            return Ok(sib_pipeline);
+                        }
+                    }
+                }
+            }
+            Err(primary_err)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

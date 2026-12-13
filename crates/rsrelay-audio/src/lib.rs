@@ -13,6 +13,7 @@ pub mod windows_wasapi;
 pub use capture::{start_capture_stream, CaptureStreamHandle};
 pub use device::{
     is_virtual_mic_input_device_name, is_virtual_mic_output_sink_name, list_audio_devices,
+    list_virtual_mic_output_candidates, list_virtual_mic_output_candidates_from_devices,
     select_default_virtual_mic_output_device, select_virtual_mic_output_from_devices,
     AudioDeviceInfo, AudioError, CaptureSource,
 };

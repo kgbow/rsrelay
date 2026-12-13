@@ -926,7 +926,8 @@ impl RsRelayGuiApp {
                 let mut should_hotswap = None;
                 if self.duplex_media_rx_device.is_none() {
                     if let (Some(ref m_rx), Some(ref def_out)) = (&st.media_rx, &new_default_out) {
-                        if &m_rx.device_name != def_out {
+                        if !is_virtual_mic_output_sink_name(def_out) && &m_rx.device_name != def_out
+                        {
                             should_hotswap = Some(def_out.clone());
                         }
                     }
@@ -1391,6 +1392,12 @@ impl RsRelayGuiApp {
             MACOS_RSRELAY_VMIC_INPUT_NAME.to_string()
         } else if lower.contains("cable input") {
             sink_name.replace("CABLE Input", "CABLE Output")
+        } else if lower.contains("cable in 16") {
+            if let Some(paren_idx) = sink_name.find('(') {
+                format!("CABLE Output {}", &sink_name[paren_idx..])
+            } else {
+                "CABLE Output (VB-Audio Virtual Cable)".to_string()
+            }
         } else if lower.contains("voicemeeter input") {
             "VoiceMeeter Out B1".to_string()
         } else {
@@ -3042,9 +3049,16 @@ impl RsRelayGuiApp {
                             }
                         }
                     } else if mic_mode == MicBusMode::ReceiveVirtualMic {
-                        let effective_vmic = self
-                            .duplex_mic_rx_device
-                            .clone()
+                        let live_vmic = self.active_duplex.as_ref().and_then(|dpx| {
+                            let st = dpx.status();
+                            if st.virtual_mic_ready {
+                                st.mic_rx.map(|r| r.device_name)
+                            } else {
+                                None
+                            }
+                        });
+                        let effective_vmic = live_vmic
+                            .or_else(|| self.duplex_mic_rx_device.clone())
                             .or_else(|| auto_vmic.clone());
                         let is_installing = self.installing_vmic_driver.load(Ordering::Relaxed);
 

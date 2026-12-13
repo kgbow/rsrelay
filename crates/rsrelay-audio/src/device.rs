@@ -74,10 +74,14 @@ pub fn is_virtual_mic_input_device_name(name: &str) -> bool {
 /// Check whether an output device name is a virtual microphone bridge sink rather than a physical speaker.
 pub fn is_virtual_mic_output_sink_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    if lower.contains("virtual speakers") {
+        return false;
+    }
     [
         "rsrelay virtual mic sink",
         "virtual mic",
         "cable input",
+        "cable in 16",
         "vb-audio",
         "blackhole",
         "soundflower",
@@ -556,33 +560,36 @@ pub(crate) mod macos_coreaudio {
     }
 }
 
-/// Select the preferred virtual microphone output sink from an already-enumerated slice of devices.
+/// Return all installed virtual microphone output sinks in descending priority order.
 ///
-/// Performs pure in-memory matching with zero OS audio host queries or kernel handle opens,
-/// making it safe to call inside 60 FPS GUI render loops.
-///
-/// Priority order:
-/// 1. `rsrelay Virtual Mic Sink` (dedicated macOS CoreAudio HAL split bridge — hardware-clocked, zero speaker hijack)
-/// 2. `CABLE Input` / `VB-Audio` (hardware-clocked WASAPI/CoreAudio virtual cable — zero `audiorelay-backend` contention)
-/// 3. `Virtual Mic (Virtual Mic for AudioRelay)` (high-resolution Windows kernel bridge)
-/// 4. `BlackHole` / `Soundflower` / `VoiceMeeter Input` / `Virtual Audio`
-pub fn select_virtual_mic_output_from_devices(devices: &[AudioDeviceInfo]) -> Option<String> {
-    // 1. Dedicated rsrelay HAL sink or hardware-clocked VB-CABLE first
-    for keyword in ["rsrelay virtual mic sink", "cable input", "vb-audio"] {
-        if let Some(dev) = devices
-            .iter()
-            .find(|d| d.is_output && d.name.to_ascii_lowercase().contains(keyword))
-        {
-            return Some(dev.name.clone());
+/// Used by automatic `Mic RX` selection so that if the highest-priority virtual cable pin is
+/// temporarily locked by another application (`AUDCLNT_E_DEVICE_IN_USE`), `DuplexSession` can
+/// seamlessly fall back to the next available virtual microphone sink (`CABLE In 16ch`,
+/// `Virtual Mic (Virtual Mic for AudioRelay)`, etc.) without ever leaking voice to speakers.
+pub fn list_virtual_mic_output_candidates_from_devices(devices: &[AudioDeviceInfo]) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |name: &str| {
+        if !candidates.iter().any(|c| c == name) {
+            candidates.push(name.to_string());
+        }
+    };
+
+    // 1. Dedicated rsrelay HAL sink or hardware-clocked VB-CABLE pins first
+    for keyword in ["rsrelay virtual mic sink", "cable input", "cable in 16", "vb-audio"] {
+        for dev in devices.iter().filter(|d| d.is_output) {
+            let lower = dev.name.to_ascii_lowercase();
+            if lower.contains(keyword) && !lower.contains("virtual speakers") {
+                push_unique(&dev.name);
+            }
         }
     }
 
     // 2. Native Windows Virtual Mic kernel bridge (appended by `list_audio_devices` when active)
-    if let Some(dev) = devices
+    for dev in devices
         .iter()
-        .find(|d| d.is_output && d.name == VIRTUAL_MIC_OUTPUT_DEVICE_NAME)
+        .filter(|d| d.is_output && d.name == VIRTUAL_MIC_OUTPUT_DEVICE_NAME)
     {
-        return Some(dev.name.clone());
+        push_unique(&dev.name);
     }
 
     // 3. Other virtual loopback cables (BlackHole, Soundflower, VoiceMeeter, Virtual Audio Driver)
@@ -593,15 +600,42 @@ pub fn select_virtual_mic_output_from_devices(devices: &[AudioDeviceInfo]) -> Op
         "voicemeeter input",
         "virtual audio",
     ] {
-        if let Some(dev) = devices
-            .iter()
-            .find(|d| d.is_output && d.name.to_ascii_lowercase().contains(keyword))
-        {
-            return Some(dev.name.clone());
+        for dev in devices.iter().filter(|d| d.is_output) {
+            let lower = dev.name.to_ascii_lowercase();
+            if lower.contains(keyword)
+                && !lower.contains("virtual speakers")
+                && !lower.contains("echo-free guard")
+            {
+                push_unique(&dev.name);
+            }
         }
     }
 
-    None
+    candidates
+}
+
+/// Enumerate host audio devices once and return all installed virtual microphone output sinks
+/// in descending priority order.
+pub fn list_virtual_mic_output_candidates() -> Vec<String> {
+    list_audio_devices()
+        .map(|devs| list_virtual_mic_output_candidates_from_devices(&devs))
+        .unwrap_or_default()
+}
+
+/// Select the preferred virtual microphone output sink from an already-enumerated slice of devices.
+///
+/// Performs pure in-memory matching with zero OS audio host queries or kernel handle opens,
+/// making it safe to call inside 60 FPS GUI render loops.
+///
+/// Priority order:
+/// 1. `rsrelay Virtual Mic Sink` (dedicated macOS CoreAudio HAL split bridge — hardware-clocked, zero speaker hijack)
+/// 2. `CABLE Input` / `CABLE In 16ch` / `VB-Audio` (hardware-clocked WASAPI/CoreAudio virtual cable)
+/// 3. `Virtual Mic (Virtual Mic for AudioRelay)` (high-resolution Windows kernel bridge)
+/// 4. `BlackHole` / `Soundflower` / `VoiceMeeter Input` / `Virtual Audio`
+pub fn select_virtual_mic_output_from_devices(devices: &[AudioDeviceInfo]) -> Option<String> {
+    list_virtual_mic_output_candidates_from_devices(devices)
+        .into_iter()
+        .next()
 }
 
 /// Automatically select the preferred virtual microphone output sink across Windows and macOS.
@@ -657,6 +691,65 @@ mod tests {
             Some(VIRTUAL_MIC_OUTPUT_DEVICE_NAME)
         );
         assert_eq!(select_virtual_mic_output_from_devices(&devices[..1]), None);
+    }
+
+    #[test]
+    fn test_virtual_mic_candidates_and_virtual_speakers_exclusion() {
+        assert!(!is_virtual_mic_output_sink_name(
+            "Virtual Speakers (Virtual Speakers for AudioRelay)"
+        ));
+        assert!(is_virtual_mic_output_sink_name(
+            "CABLE In 16ch (VB-Audio Virtual Cable)"
+        ));
+
+        let devices = vec![
+            AudioDeviceInfo {
+                name: "Virtual Speakers (Virtual Speakers for AudioRelay)".to_string(),
+                is_input: false,
+                is_output: true,
+                is_default_input: false,
+                is_default_output: false,
+                default_sample_rate: Some(48_000),
+                default_channels: Some(2),
+            },
+            AudioDeviceInfo {
+                name: "CABLE In 16ch (VB-Audio Virtual Cable)".to_string(),
+                is_input: false,
+                is_output: true,
+                is_default_input: false,
+                is_default_output: false,
+                default_sample_rate: Some(48_000),
+                default_channels: Some(2),
+            },
+            AudioDeviceInfo {
+                name: VIRTUAL_MIC_OUTPUT_DEVICE_NAME.to_string(),
+                is_input: false,
+                is_output: true,
+                is_default_input: false,
+                is_default_output: false,
+                default_sample_rate: Some(48_000),
+                default_channels: Some(2),
+            },
+            AudioDeviceInfo {
+                name: "CABLE Input (VB-Audio Virtual Cable)".to_string(),
+                is_input: false,
+                is_output: true,
+                is_default_input: false,
+                is_default_output: true,
+                default_sample_rate: Some(48_000),
+                default_channels: Some(2),
+            },
+        ];
+
+        let candidates = list_virtual_mic_output_candidates_from_devices(&devices);
+        assert_eq!(
+            candidates,
+            vec![
+                "CABLE Input (VB-Audio Virtual Cable)".to_string(),
+                "CABLE In 16ch (VB-Audio Virtual Cable)".to_string(),
+                VIRTUAL_MIC_OUTPUT_DEVICE_NAME.to_string(),
+            ]
+        );
     }
 
     #[cfg(target_os = "macos")]

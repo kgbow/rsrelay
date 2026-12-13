@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::bail;
 use rsrelay_audio::{
-    is_null_virtual_mic_filter, select_default_virtual_mic_output_device, CaptureSource,
+    is_null_virtual_mic_filter, list_virtual_mic_output_candidates, CaptureSource,
     NULL_VIRTUAL_MIC_DEVICE_NAME,
 };
 use rsrelay_proto::{
@@ -299,33 +299,73 @@ impl DuplexSession {
                     None
                 }
             });
-            let resolved_vmic = match explicit_vmic {
+            let mic_rx_mdns = take_mdns();
+            let mic_rx_node = format!("rsrelay-vmic-{:?}", cfg.role).to_lowercase();
+
+            match explicit_vmic {
                 Some(dev) => {
                     if is_null_virtual_mic_filter(&dev) {
                         virtual_mic_ready = false;
                     }
-                    dev
+                    let rx_cfg = ReceiverSessionConfig {
+                        bind_addr: SocketAddr::new(unspecified_ip, cfg.uplink_udp_port),
+                        device_name: Some(dev),
+                        channels: cfg.mic_channels,
+                        target_buffer_ms: effective_buffer_ms,
+                        initial_volume: cfg.mic_rx_gain,
+                        advertise_mdns: mic_rx_mdns,
+                        node_name: mic_rx_node,
+                    };
+                    Some(ReceiverSession::start(rx_cfg)?)
                 }
-                None => match select_default_virtual_mic_output_device() {
-                    Some(auto_vmic) => auto_vmic,
-                    None => {
+                None => {
+                    let candidates = list_virtual_mic_output_candidates();
+                    if candidates.is_empty() {
                         // Never fall back to physical speakers when receiving a microphone stream!
                         virtual_mic_ready = false;
-                        NULL_VIRTUAL_MIC_DEVICE_NAME.to_string()
+                        let rx_cfg = ReceiverSessionConfig {
+                            bind_addr: SocketAddr::new(unspecified_ip, cfg.uplink_udp_port),
+                            device_name: Some(NULL_VIRTUAL_MIC_DEVICE_NAME.to_string()),
+                            channels: cfg.mic_channels,
+                            target_buffer_ms: effective_buffer_ms,
+                            initial_volume: cfg.mic_rx_gain,
+                            advertise_mdns: mic_rx_mdns,
+                            node_name: mic_rx_node,
+                        };
+                        Some(ReceiverSession::start(rx_cfg)?)
+                    } else {
+                        let mut started_rx = None;
+                        let mut last_err = None;
+                        for candidate in candidates {
+                            let rx_cfg = ReceiverSessionConfig {
+                                bind_addr: SocketAddr::new(unspecified_ip, cfg.uplink_udp_port),
+                                device_name: Some(candidate.clone()),
+                                channels: cfg.mic_channels,
+                                target_buffer_ms: effective_buffer_ms,
+                                initial_volume: cfg.mic_rx_gain,
+                                advertise_mdns: mic_rx_mdns,
+                                node_name: mic_rx_node.clone(),
+                            };
+                            match ReceiverSession::start(rx_cfg) {
+                                Ok(rx) => {
+                                    started_rx = Some(rx);
+                                    break;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Auto Virtual Mic candidate '{candidate}' unavailable ({err}); trying next virtual mic sink"
+                                    );
+                                    last_err = Some(err);
+                                }
+                            }
+                        }
+                        match started_rx {
+                            Some(rx) => Some(rx),
+                            None => return Err(last_err.expect("candidates non-empty")),
+                        }
                     }
-                },
-            };
-
-            let rx_cfg = ReceiverSessionConfig {
-                bind_addr: SocketAddr::new(unspecified_ip, cfg.uplink_udp_port),
-                device_name: Some(resolved_vmic),
-                channels: cfg.mic_channels,
-                target_buffer_ms: effective_buffer_ms,
-                initial_volume: cfg.mic_rx_gain,
-                advertise_mdns: take_mdns(),
-                node_name: format!("rsrelay-vmic-{:?}", cfg.role).to_lowercase(),
-            };
-            Some(ReceiverSession::start(rx_cfg)?)
+                }
+            }
         } else {
             None
         };
